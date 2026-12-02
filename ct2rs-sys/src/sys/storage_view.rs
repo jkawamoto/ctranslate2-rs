@@ -13,7 +13,7 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ops::Deref;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use cxx::UniquePtr;
 
 use super::Device;
@@ -56,7 +56,19 @@ pub struct StorageView<'a> {
 
 impl<'a> StorageView<'a> {
     /// Creates a storage view with the given shape from the given array of float values.
+    ///
+    /// Returns an error if the number of elements of `shape` differs from the length of `init`.
     pub fn new(shape: &[usize], init: &'a mut [f32], device: Device) -> Result<Self> {
+        // CTranslate2 reads as many values as the shape holds, so it must match the slice.
+        let size = shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim));
+        ensure!(
+            size == Some(init.len()),
+            "the shape {shape:?} must match the number of values ({})",
+            init.len()
+        );
+
         Ok(Self {
             ptr: ffi::storage_view(shape, init, device)?,
             phantom: PhantomData,
@@ -138,5 +150,17 @@ mod tests {
         assert_eq!(v.rank(), rank);
         assert!(!v.empty());
         assert_eq!(v.device(), Device::CPU);
+    }
+
+    #[test]
+    fn test_constructor_rejects_mismatched_shape() {
+        let mut data = [1., 2., 3., 4.];
+
+        assert!(StorageView::new(&[16], &mut data, Default::default()).is_err());
+        assert!(StorageView::new(&[2], &mut data, Default::default()).is_err());
+        // The product of this shape wraps around to 0.
+        assert!(
+            StorageView::new(&[2, 1 << (usize::BITS - 1)], &mut [], Default::default()).is_err()
+        );
     }
 }
