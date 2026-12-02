@@ -12,36 +12,24 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{anyhow, Error, Result};
 use cxx::UniquePtr;
 
 use super::{config, vec_ffi_vecstr, BatchType, Config, GenerationStepResult, VecStr, VecString};
 
-trait GenerationCallback {
-    fn execute(&mut self, res: GenerationStepResult) -> bool;
-}
+/// CTranslate2 calls the callback from its worker threads, and from several at once when it runs
+/// more than one replica. So the callback must be `Send`, and the mutex runs one call at a time.
+struct TranslationCallbackBox<'a>(
+    Mutex<Option<&'a mut (dyn FnMut(GenerationStepResult) -> bool + Send)>>,
+);
 
-impl<F: FnMut(GenerationStepResult) -> bool> GenerationCallback for F {
-    fn execute(&mut self, args: GenerationStepResult) -> bool {
-        self(args)
-    }
-}
-type TranslationCallbackBox<'a> = Box<dyn GenerationCallback + 'a>;
-
-impl<'a> From<Option<&'a mut dyn FnMut(GenerationStepResult) -> bool>>
-    for TranslationCallbackBox<'a>
-{
-    fn from(opt: Option<&'a mut dyn FnMut(GenerationStepResult) -> bool>) -> Self {
-        match opt {
-            None => Box::new(|_| false) as TranslationCallbackBox,
-            Some(c) => Box::new(c) as TranslationCallbackBox,
-        }
-    }
-}
-
-fn execute_translation_callback(f: &mut TranslationCallbackBox, arg: GenerationStepResult) -> bool {
-    f.execute(arg)
+fn execute_translation_callback(f: &TranslationCallbackBox, arg: GenerationStepResult) -> bool {
+    f.0.lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|callback| callback(arg))
 }
 
 #[cxx::bridge]
@@ -85,7 +73,7 @@ mod ffi {
     extern "Rust" {
         type TranslationCallbackBox<'a>;
         fn execute_translation_callback(
-            f: &mut TranslationCallbackBox,
+            f: &TranslationCallbackBox,
             arg: GenerationStepResult,
         ) -> bool;
     }
@@ -111,7 +99,7 @@ mod ffi {
             source: &Vec<VecStr>,
             options: &TranslationOptions,
             has_callback: bool,
-            callback: &mut TranslationCallbackBox,
+            callback: &TranslationCallbackBox,
         ) -> Result<Vec<TranslationResult>>;
 
         fn translate_batch_with_target_prefix(
@@ -120,7 +108,7 @@ mod ffi {
             target_prefix: &Vec<VecStr>,
             options: &TranslationOptions,
             has_callback: bool,
-            callback: &mut TranslationCallbackBox,
+            callback: &TranslationCallbackBox,
         ) -> Result<Vec<TranslationResult>>;
 
         fn num_queued_batches(self: &Translator) -> Result<usize>;
@@ -465,7 +453,7 @@ impl Translator {
         &self,
         source: &[Vec<T>],
         options: &TranslationOptions<U, V>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> bool>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> bool + Send)>,
     ) -> Result<Vec<TranslationResult>>
     where
         T: AsRef<str>,
@@ -478,7 +466,7 @@ impl Translator {
                 &vec_ffi_vecstr(source),
                 &options.to_ffi(),
                 callback.is_some(),
-                &mut TranslationCallbackBox::from(callback),
+                &TranslationCallbackBox(Mutex::new(callback)),
             )?
             .into_iter()
             .map(TranslationResult::from)
@@ -514,7 +502,7 @@ impl Translator {
         source: &[Vec<T>],
         target_prefix: &[Vec<U>],
         options: &TranslationOptions<V, W>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> bool>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> bool + Send)>,
     ) -> Result<Vec<TranslationResult>>
     where
         T: AsRef<str>,
@@ -529,7 +517,7 @@ impl Translator {
                 &vec_ffi_vecstr(target_prefix),
                 &options.to_ffi(),
                 callback.is_some(),
-                &mut TranslationCallbackBox::from(callback),
+                &TranslationCallbackBox(Mutex::new(callback)),
             )?
             .into_iter()
             .map(TranslationResult::from)
@@ -615,8 +603,12 @@ impl TranslationResult {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
     use super::ffi::{VecStr, VecString};
-    use super::{ffi, TranslationOptions, TranslationResult};
+    use super::{ffi, Config, TranslationOptions, TranslationResult, Translator};
 
     #[test]
     fn options_to_ffi() {
@@ -710,5 +702,40 @@ mod tests {
         assert_eq!(res.score(), None);
         assert_eq!(res.num_hypotheses(), 0);
         assert!(!res.has_scores());
+    }
+
+    #[test]
+    #[ignore]
+    fn translate_batch_runs_one_callback_at_a_time() {
+        let model = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/CTranslate2/tests/data/models/v2/aren-transliteration"
+        );
+        // Two replicas run the batches of one call in parallel.
+        let config = Config {
+            device_indices: vec![0, 0],
+            ..Default::default()
+        };
+        let translator = Translator::new(model, &config).unwrap();
+        let source = vec![vec!["آ", "ت", "ز", "م", "و", "ن"]; 8];
+        let options = TranslationOptions::<String, String> {
+            beam_size: 1,
+            max_batch_size: 1,
+            ..Default::default()
+        };
+
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let mut callback = |_| {
+            max_active.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(1));
+            active.fetch_sub(1, Ordering::SeqCst);
+            false
+        };
+        translator
+            .translate_batch(&source, &options, Some(&mut callback))
+            .unwrap();
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
     }
 }

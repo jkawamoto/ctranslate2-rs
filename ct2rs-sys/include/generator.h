@@ -36,7 +36,7 @@ public:
         const rust::Vec<VecStr>& start_tokens,
         const GenerationOptions& options,
         bool has_callback,
-        GenerationCallbackBox& callback
+        const GenerationCallbackBox& callback
     ) const;
 
     rust::Vec<ScoringResult> score_batch(

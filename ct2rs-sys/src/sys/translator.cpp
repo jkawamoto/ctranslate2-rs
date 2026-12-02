@@ -20,7 +20,7 @@ using std::vector;
 
 inline std::function<bool(ctranslate2::GenerationStepResult)> convert_callback(
     bool has_callback,
-    TranslationCallbackBox& callback
+    const TranslationCallbackBox& callback
 ) {
     if (!has_callback) {
         return nullptr;
@@ -46,7 +46,7 @@ inline std::function<bool(ctranslate2::GenerationStepResult)> convert_callback(
 inline ctranslate2::TranslationOptions convert_options(
     const TranslationOptions& options,
     bool has_callback,
-    TranslationCallbackBox& callback
+    const TranslationCallbackBox& callback
 ) {
     variant<string, vector<string>, vector<size_t>> end_token;
     if (!options.end_token.empty()) {
@@ -83,9 +83,16 @@ inline ctranslate2::TranslationOptions convert_options(
     };
 }
 
-inline Vec<TranslationResult> convert_results(const std::vector<ctranslate2::TranslationResult> results) {
+inline Vec<TranslationResult> convert_results(std::vector<std::future<ctranslate2::TranslationResult>> futures) {
+    // A failed batch makes its future throw while other batches can still call the callback,
+    // so wait for every batch before reading any result.
+    for (const auto& future : futures) {
+        future.wait();
+    }
+
     Vec<TranslationResult> res;
-    for (const auto& item : results) {
+    for (auto& future : futures) {
+        const auto& item = future.get();
         res.push_back(TranslationResult {
             to_rust<VecString>(item.hypotheses),
             to_rust(item.scores),
@@ -99,9 +106,9 @@ Vec<TranslationResult> Translator::translate_batch(
     const Vec<VecStr>& source,
     const TranslationOptions& options,
     bool has_callback,
-    TranslationCallbackBox& callback
+    const TranslationCallbackBox& callback
 ) const {
-    return convert_results(this->impl->translate_batch(
+    return convert_results(this->impl->translate_batch_async(
         from_rust(source),
         convert_options(options, has_callback, callback),
         options.max_batch_size,
@@ -114,9 +121,9 @@ Vec<TranslationResult> Translator::translate_batch_with_target_prefix(
     const Vec<VecStr>& target_prefix,
     const TranslationOptions& options,
     bool has_callback,
-    TranslationCallbackBox& callback
+    const TranslationCallbackBox& callback
 ) const {
-    return convert_results(this->impl->translate_batch(
+    return convert_results(this->impl->translate_batch_async(
         from_rust(source),
         from_rust(target_prefix),
         convert_options(options, has_callback, callback),
