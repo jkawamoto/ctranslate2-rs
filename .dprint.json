@@ -10,7 +10,7 @@
     "ct2rs-sys/CTranslate2/**"
   ],
   "plugins": [
-    "npm:@dprint/markdown@0.29.0",
+    "npm:@dprint/markdown@0.29.1",
     "npm:@dprint/toml@0.10.0"
   ]
 }
