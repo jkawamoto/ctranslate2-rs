@@ -8,6 +8,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use cmake::Config;
 use walkdir::WalkDir;
@@ -97,17 +98,15 @@ fn build_ctranslate2() {
     if cuda {
         let cuda = cuda_root().expect("CUDA_TOOLKIT_ROOT_DIR is not specified");
         cmake.define("WITH_CUDA", "ON");
-        cmake.define("CUDA_TOOLKIT_ROOT_DIR", &cuda);
-        let arch_config = resolve_cuda_arch_list();
-        cmake.define("CUDA_ARCH_LIST", &arch_config.cmake_value);
-        let mut nvcc_flags = Vec::new();
+        cmake.define("CUDAToolkit_ROOT", &cuda);
+        cmake.define("CMAKE_CUDA_ARCHITECTURES", resolve_cuda_arch_list(&cuda));
+        cmake.define("CMAKE_POSITION_INDEPENDENT_CODE", "ON");
+        println!("cargo:rerun-if-env-changed=CUDAFLAGS");
+        let mut nvcc_flags = env::var("CUDAFLAGS").unwrap_or_default();
         if cfg!(feature = "cuda-small-binary") {
-            nvcc_flags.push("-Xfatbin=-compress-all".to_string());
+            nvcc_flags.push_str(" -Xfatbin=-compress-all");
         }
-        nvcc_flags.extend(arch_config.extra_nvcc_flags);
-        if !nvcc_flags.is_empty() {
-            cmake.define("CUDA_NVCC_FLAGS", nvcc_flags.join(";"));
-        }
+        cmake.define("CMAKE_CUDA_FLAGS", nvcc_flags.trim());
         println!("cargo:rustc-link-search={}", cuda.join("lib").display());
         println!("cargo:rustc-link-search={}", cuda.join("lib64").display());
         println!("cargo:rustc-link-search={}", cuda.join("lib/x64").display());
@@ -209,94 +208,133 @@ fn build_ctranslate2() {
     link_libraries(ctranslate2.join("build"));
 }
 
-struct CudaArchConfig {
-    cmake_value: String,
-    extra_nvcc_flags: Vec<String>,
-}
-
-fn resolve_cuda_arch_list() -> CudaArchConfig {
+fn resolve_cuda_arch_list(cuda: &Path) -> String {
+    for key in [
+        "CUDAARCHS",
+        "CUDA_ARCH_LIST",
+        "CT2_CUDA_ARCH_LIST",
+        "CUDACXX",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    if let Ok(archs) = env::var("CUDAARCHS") {
+        if !archs.trim().is_empty() {
+            return archs;
+        }
+    }
     let raw = env::var("CUDA_ARCH_LIST")
         .or_else(|_| env::var("CT2_CUDA_ARCH_LIST"))
-        .unwrap_or_else(|_| "Common".to_string());
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return CudaArchConfig {
-            cmake_value: "Common".to_string(),
-            extra_nvcc_flags: Vec::new(),
-        };
+        .unwrap_or_default();
+    let archs = raw
+        .split(|c: char| c == ';' || c == ',' || c.is_whitespace())
+        .filter(|arch| !arch.is_empty())
+        .collect::<Vec<_>>();
+    match archs.as_slice() {
+        [] | ["Common"] | ["Auto"] | ["All"] => default_cuda_architectures(cuda, raw.trim()),
+        [mode @ ("native" | "all" | "all-major")] => (*mode).to_owned(),
+        _ => archs
+            .into_iter()
+            .map(cmake_cuda_architecture)
+            .collect::<Vec<_>>()
+            .join(";"),
     }
+}
 
-    let mut cmake_tokens = Vec::new();
-    let mut extra_flags = Vec::new();
+fn cmake_cuda_architecture(arch: &str) -> String {
+    let (arch, suffix) = match arch.strip_suffix("+PTX") {
+        Some(arch) => (arch, ""),
+        None if arch.ends_with("-real") || arch.ends_with("-virtual") => (arch, ""),
+        None => (arch, "-real"),
+    };
+    let arch = arch
+        .trim_start_matches("compute_")
+        .trim_start_matches("sm_");
+    let arch = match arch {
+        "Kepler+Tegra" => "32",
+        "Kepler+Tesla" => "37",
+        "Kepler" => "30;35",
+        "Maxwell+Tegra" => "53",
+        "Maxwell" => "50;52",
+        "Pascal" => "60;61",
+        "Volta" => "70",
+        "Turing" => "75",
+        "Ampere" => "80",
+        arch => arch,
+    };
+    format!("{}{suffix}", arch.replace('.', "").replace(';', "-real;"))
+}
 
-    for token in trimmed.split(|c: char| c == ';' || c == ',' || c.is_whitespace()) {
-        if token.is_empty() {
-            continue;
-        }
-        if let Some(arch) = parse_cuda_arch(token) {
-            if arch.major < 10 {
-                cmake_tokens.push(format!("{}.{}", arch.major, arch.minor));
-            } else {
-                extra_flags.push(format!(
-                    "-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}",
-                    major = arch.major,
-                    minor = arch.minor
-                ));
+fn default_cuda_architectures(cuda: &Path, mode: &str) -> String {
+    let toolkit_nvcc = cuda
+        .join("bin")
+        .join(format!("nvcc{}", env::consts::EXE_SUFFIX));
+    let nvcc = env::var_os("CUDACXX")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| toolkit_nvcc.is_file().then_some(toolkit_nvcc))
+        .unwrap_or_else(|| PathBuf::from("nvcc"));
+    let output = Command::new(&nvcc)
+        .arg("--list-gpu-code")
+        .output()
+        .unwrap_or_else(|err| panic!("Could not run {}: {err}", nvcc.display()));
+    let codes = if output.status.success() {
+        String::from_utf8_lossy(&output.stdout)
+    } else {
+        let version = Command::new(&nvcc).arg("--version").output();
+        assert!(
+            version.is_ok_and(|version| version.status.success()
+                && String::from_utf8_lossy(&version.stdout).contains("release 11.0,")),
+            "Could not query CUDA architectures from {}: {}",
+            nvcc.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        // CUDA 11.0 predates --list-gpu-code.
+        "sm_53 sm_60 sm_61 sm_62 sm_70 sm_72 sm_75 sm_80".into()
+    };
+    let mut supported: Vec<u32> = codes
+        .split_whitespace()
+        .filter_map(|code| code.strip_prefix("sm_")?.parse().ok())
+        // The AWQ kernels use half-precision instructions unavailable below sm_53.
+        .filter(|&arch| arch >= 53)
+        .collect();
+    supported.sort_unstable();
+    supported.dedup();
+
+    if mode == "Auto" {
+        if let Ok(output) = Command::new("nvidia-smi")
+            .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+            .output()
+        {
+            let mut local: Vec<_> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|arch| arch.trim().replace('.', "").parse::<u32>().ok())
+                .filter(|arch| supported.contains(arch))
+                .map(|arch| format!("{arch}-real"))
+                .collect();
+            local.sort_unstable();
+            local.dedup();
+            if output.status.success() && !local.is_empty() {
+                return local.join(";");
             }
-        } else {
-            cmake_tokens.push(token.trim().to_string());
         }
     }
 
-    if cmake_tokens.is_empty() {
-        cmake_tokens.push("Common".to_string());
-    }
-
-    CudaArchConfig {
-        cmake_value: cmake_tokens.join(";"),
-        extra_nvcc_flags: extra_flags,
-    }
-}
-
-#[derive(Copy, Clone)]
-struct ParsedArch {
-    major: u32,
-    minor: u32,
-}
-
-fn parse_cuda_arch(token: &str) -> Option<ParsedArch> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rest) = trimmed.strip_prefix("compute_") {
-        return parse_arch_pair(rest.parse::<u32>().ok()?);
-    }
-    if trimmed.contains('.') {
-        let mut parts = trimmed.split('.');
-        let major: u32 = parts.next()?.parse().ok()?;
-        let minor_part = parts.next().unwrap_or("0");
-        let minor_char = minor_part
-            .chars()
-            .find(|c| c.is_ascii_digit())
-            .unwrap_or('0');
-        let minor = minor_char.to_digit(10)? as u32;
-        return Some(ParsedArch { major, minor });
-    }
-    if let Ok(value) = trimmed.parse::<u32>() {
-        return parse_arch_pair(value);
-    }
-    None
-}
-
-fn parse_arch_pair(value: u32) -> Option<ParsedArch> {
-    if value < 10 {
-        return None;
-    }
-    Some(ParsedArch {
-        major: value / 10,
-        minor: value % 10,
-    })
+    let common: Vec<_> = [53, 60, 61, 70, 75, 80, 86]
+        .into_iter()
+        .filter(|arch| supported.contains(arch))
+        .collect();
+    let archs = match mode {
+        "All" => supported.as_slice(),
+        _ if common.is_empty() => &supported[..supported.len().min(1)],
+        _ => &common,
+    };
+    let (last, rest) = archs
+        .split_last()
+        .expect("CUDA toolkit has no supported architecture (sm_53 or newer)");
+    let mut archs: Vec<_> = rest.iter().map(|arch| format!("{arch}-real")).collect();
+    // Keep PTX for the highest architecture so binaries can run on newer GPUs.
+    archs.push(last.to_string());
+    archs.join(";")
 }
 
 fn link_system_libraries() {
@@ -475,15 +513,16 @@ fn link_libraries<T: AsRef<Path>>(root: T) {
 // copies or substantial portions of the Software.
 fn cuda_root() -> Option<PathBuf> {
     let env_vars = [
+        "CUDAToolkit_ROOT",
         "CUDA_PATH",
         "CUDA_ROOT",
         "CUDA_TOOLKIT_ROOT_DIR",
         "CUDNN_LIB",
     ];
-    let env_vars = env_vars
-        .into_iter()
-        .map(std::env::var)
-        .filter_map(Result::ok);
+    for key in env_vars {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let env_vars = env_vars.into_iter().filter_map(|key| env::var_os(key));
 
     let roots = [
         "/usr",
