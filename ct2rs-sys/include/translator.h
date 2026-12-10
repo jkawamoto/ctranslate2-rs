@@ -35,7 +35,7 @@ public:
         const rust::Vec<VecStr>& source,
         const TranslationOptions& options,
         bool has_callback,
-        TranslationCallbackBox& callback
+        const TranslationCallbackBox& callback
     ) const;
 
     rust::Vec<TranslationResult>
@@ -44,7 +44,7 @@ public:
         const rust::Vec<VecStr>& target_prefix,
         const TranslationOptions& options,
         bool has_callback,
-        TranslationCallbackBox& callback
+        const TranslationCallbackBox& callback
     ) const;
 
     inline size_t num_queued_batches() const {

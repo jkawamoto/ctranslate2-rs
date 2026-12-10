@@ -186,9 +186,10 @@ impl<T: Tokenizer> Translator<T> {
         &self,
         sources: &[U],
         options: &TranslationOptions<V, W>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(String, Option<f32>)>>
     where
+        T: Sync,
         U: AsRef<str>,
         V: AsRef<str>,
         W: AsRef<str>,
@@ -211,9 +212,10 @@ impl<T: Tokenizer> Translator<T> {
         sources: &[U],
         source_prefixes: &[Vec<V>],
         options: &TranslationOptions<W, X>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(String, Option<f32>)>>
     where
+        T: Sync,
         U: AsRef<str>,
         V: AsRef<str>,
         W: AsRef<str>,
@@ -253,9 +255,10 @@ impl<T: Tokenizer> Translator<T> {
         sources: &[U],
         target_prefixes: &Vec<Vec<V>>,
         options: &TranslationOptions<W, E>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(String, Option<f32>)>>
     where
+        T: Sync,
         U: AsRef<str>,
         V: AsRef<str>,
         W: AsRef<str>,
@@ -285,9 +288,10 @@ impl<T: Tokenizer> Translator<T> {
         source_prefixes: &[Vec<V>],
         target_prefixes: &[Vec<W>],
         options: &TranslationOptions<X, Y>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(String, Option<f32>)>>
     where
+        T: Sync,
         U: AsRef<str>,
         V: AsRef<str>,
         W: AsRef<str>,
@@ -313,9 +317,10 @@ impl<T: Tokenizer> Translator<T> {
         sources: Vec<Vec<String>>,
         target_prefixes: Option<&[Vec<String>]>,
         options: &TranslationOptions<V, W>,
-        mut callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        mut callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(String, Option<f32>)>>
     where
+        T: Sync,
         V: AsRef<str>,
         W: AsRef<str>,
     {

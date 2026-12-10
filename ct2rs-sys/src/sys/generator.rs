@@ -12,6 +12,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Debug, Formatter};
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{anyhow, Error, Result};
 use cxx::UniquePtr;
@@ -21,31 +22,17 @@ use super::{
     VecStr, VecString, VecUSize,
 };
 
-trait GenerationCallback {
-    fn execute(&mut self, res: GenerationStepResult) -> bool;
-}
+/// CTranslate2 calls the callback from its worker threads, and from several at once when it runs
+/// more than one replica. So the callback must be `Send`, and the mutex runs one call at a time.
+struct GenerationCallbackBox<'a>(
+    Mutex<Option<&'a mut (dyn FnMut(GenerationStepResult) -> bool + Send)>>,
+);
 
-impl<F: FnMut(GenerationStepResult) -> bool> GenerationCallback for F {
-    fn execute(&mut self, args: GenerationStepResult) -> bool {
-        self(args)
-    }
-}
-
-type GenerationCallbackBox<'a> = Box<dyn GenerationCallback + 'a>;
-
-impl<'a> From<Option<&'a mut dyn FnMut(GenerationStepResult) -> bool>>
-    for GenerationCallbackBox<'a>
-{
-    fn from(opt: Option<&'a mut dyn FnMut(GenerationStepResult) -> bool>) -> Self {
-        match opt {
-            None => Box::new(|_| false) as GenerationCallbackBox,
-            Some(c) => Box::new(c) as GenerationCallbackBox,
-        }
-    }
-}
-
-fn execute_generation_callback(f: &mut GenerationCallbackBox, arg: GenerationStepResult) -> bool {
-    f.execute(arg)
+fn execute_generation_callback(f: &GenerationCallbackBox, arg: GenerationStepResult) -> bool {
+    f.0.lock()
+        .unwrap()
+        .as_mut()
+        .is_some_and(|callback| callback(arg))
 }
 
 #[cxx::bridge]
@@ -86,7 +73,7 @@ mod ffi {
     extern "Rust" {
         type GenerationCallbackBox<'a>;
         fn execute_generation_callback(
-            f: &mut GenerationCallbackBox,
+            f: &GenerationCallbackBox,
             arg: GenerationStepResult,
         ) -> bool;
     }
@@ -116,7 +103,7 @@ mod ffi {
             start_tokens: &Vec<VecStr>,
             options: &GenerationOptions,
             has_callback: bool,
-            callback: &mut GenerationCallbackBox,
+            callback: &GenerationCallbackBox,
         ) -> Result<Vec<GenerationResult>>;
 
         fn score_batch(
@@ -256,7 +243,7 @@ impl Generator {
         &self,
         start_tokens: &[Vec<T>],
         options: &GenerationOptions<U, V, W>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> bool>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> bool + Send)>,
     ) -> Result<Vec<GenerationResult>> {
         Ok(self
             .ptr
@@ -264,7 +251,7 @@ impl Generator {
                 &vec_ffi_vecstr(start_tokens),
                 &options.to_ffi(),
                 callback.is_some(),
-                &mut GenerationCallbackBox::from(callback),
+                &GenerationCallbackBox(Mutex::new(callback)),
             )?
             .into_iter()
             .map(GenerationResult::from)

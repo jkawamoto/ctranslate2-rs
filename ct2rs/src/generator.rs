@@ -168,9 +168,10 @@ impl<T: Tokenizer> Generator<T> {
         &self,
         prompts: &[U],
         options: &GenerationOptions<V, E, W>,
-        callback: Option<&mut dyn FnMut(GenerationStepResult) -> Result<()>>,
+        callback: Option<&mut (dyn FnMut(GenerationStepResult) -> Result<()> + Send)>,
     ) -> anyhow::Result<Vec<(Vec<String>, Vec<f32>)>>
     where
+        T: Sync,
         U: AsRef<str>,
         V: AsRef<str>,
         W: AsRef<str>,
