@@ -1,3 +1,3 @@
 [submodule "CTranslate2"]
 	path = ct2rs-sys/CTranslate2
-	url = https://github.com/OpenNMT/CTranslate2.git
+	url = https://github.com/jkawamoto/CTranslate2.git
